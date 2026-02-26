@@ -1,0 +1,510 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>円形ブロック崩し</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            background: #06060f;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            min-height: 100vh;
+        }
+        canvas { cursor: none; display: block; }
+    </style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+const SIZE = Math.min(window.innerWidth, window.innerHeight, 700);
+canvas.width  = SIZE;
+canvas.height = SIZE;
+
+const CX = SIZE / 2;
+const CY = SIZE / 2;
+const INNER_R  = SIZE * 0.11;   // 中央セーフゾーン半径
+const OUTER_R  = SIZE * 0.48;   // 外壁半径
+const BALL_R   = SIZE * 0.013;
+const BALL_SPD = SIZE * 0.006;
+const PADDLE_R   = INNER_R;
+const PADDLE_ARC = Math.PI / 7; // パドルの半角幅
+const BLOCK_HALF_RADIAL = SIZE * 0.03; // ブロックの厚みの半分
+
+// 各リングの設定
+const RING_CONFIGS = [
+    { r: INNER_R + SIZE * 0.09, count: 18, color: '#ff4757', darkColor: '#c0392b', pts: 40 },
+    { r: INNER_R + SIZE * 0.16, count: 26, color: '#ff9f43', darkColor: '#d68910', pts: 30 },
+    { r: INNER_R + SIZE * 0.23, count: 34, color: '#ffd32a', darkColor: '#b7950b', pts: 20 },
+    { r: INNER_R + SIZE * 0.30, count: 42, color: '#2ed573', darkColor: '#1a8a47', pts: 10 },
+];
+
+// ゲーム状態
+let paddleAngle = -Math.PI / 2;
+let ball   = { x: 0, y: 0, vx: 0, vy: 0, active: false };
+let trail  = [];
+let blocks = [];
+let particles = [];
+let score  = 0;
+let lives  = 3;
+let state  = 'start'; // start / playing / dead / gameover / won
+
+// ---- 初期化 ----
+function initGame() {
+    score = 0;
+    lives = 3;
+    particles = [];
+    trail = [];
+    initBlocks();
+    launchBall();
+    state = 'playing';
+}
+
+function initBlocks() {
+    blocks = [];
+    RING_CONFIGS.forEach(cfg => {
+        const step = (2 * Math.PI) / cfg.count;
+        for (let i = 0; i < cfg.count; i++) {
+            blocks.push({
+                angle:     i * step + step * 0.5,
+                r:         cfg.r,
+                halfArc:   step * 0.42,
+                color:     cfg.color,
+                darkColor: cfg.darkColor,
+                pts:       cfg.pts,
+                alive:     true,
+            });
+        }
+    });
+}
+
+function launchBall() {
+    const a = paddleAngle;
+    ball.x  = CX + (INNER_R + BALL_R + 3) * Math.cos(a);
+    ball.y  = CY + (INNER_R + BALL_R + 3) * Math.sin(a);
+    ball.vx = BALL_SPD * Math.cos(a);
+    ball.vy = BALL_SPD * Math.sin(a);
+    ball.active = true;
+    trail = [];
+}
+
+// ---- ユーティリティ ----
+function normAngle(a) {
+    while (a >  Math.PI) a -= 2 * Math.PI;
+    while (a < -Math.PI) a += 2 * Math.PI;
+    return a;
+}
+
+// ---- パーティクル ----
+function spawnParticles(x, y, color) {
+    for (let i = 0; i < 10; i++) {
+        const a   = Math.random() * Math.PI * 2;
+        const spd = Math.random() * 3 + 1;
+        particles.push({ x, y, vx: Math.cos(a)*spd, vy: Math.sin(a)*spd,
+                         color, life: 1, size: Math.random() * 3 + 1.5 });
+    }
+}
+
+function updateParticles() {
+    particles = particles.filter(p => p.life > 0);
+    particles.forEach(p => {
+        p.x  += p.vx; p.y  += p.vy;
+        p.vx *= 0.93; p.vy *= 0.93;
+        p.life -= 0.035;
+    });
+}
+
+function drawParticles() {
+    particles.forEach(p => {
+        ctx.globalAlpha = Math.max(0, p.life);
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+        ctx.fill();
+    });
+    ctx.globalAlpha = 1;
+}
+
+// ---- 更新 ----
+function update() {
+    if (state !== 'playing') return;
+
+    // トレイル記録
+    trail.push({ x: ball.x, y: ball.y });
+    if (trail.length > 18) trail.shift();
+
+    ball.x += ball.vx;
+    ball.y += ball.vy;
+
+    const dx   = ball.x - CX;
+    const dy   = ball.y - CY;
+    const dist = Math.sqrt(dx * dx + dy * dy);
+    const nx   = dx / dist;
+    const ny   = dy / dist;
+    const ballAngle = Math.atan2(dy, dx);
+
+    // 外壁で反射
+    if (dist + BALL_R >= OUTER_R) {
+        const dot = ball.vx * nx + ball.vy * ny;
+        ball.vx -= 2 * dot * nx;
+        ball.vy -= 2 * dot * ny;
+        ball.x = CX + (OUTER_R - BALL_R - 1) * nx;
+        ball.y = CY + (OUTER_R - BALL_R - 1) * ny;
+    }
+
+    // パドルで反射
+    if (dist <= INNER_R + BALL_R + 5 && dist >= INNER_R - BALL_R - 5) {
+        const relA = normAngle(ballAngle - paddleAngle);
+        if (Math.abs(relA) <= PADDLE_ARC) {
+            const dot = ball.vx * nx + ball.vy * ny;
+            if (dot < 0) {
+                ball.vx -= 2 * dot * nx;
+                ball.vy -= 2 * dot * ny;
+                // スピン効果
+                const spin = (relA / PADDLE_ARC) * 0.35;
+                ball.vx += -ny * spin * BALL_SPD;
+                ball.vy +=  nx * spin * BALL_SPD;
+                // 速度を正規化
+                const spd = Math.sqrt(ball.vx**2 + ball.vy**2);
+                ball.vx = ball.vx / spd * BALL_SPD;
+                ball.vy = ball.vy / spd * BALL_SPD;
+                ball.x = CX + (INNER_R + BALL_R + 3) * nx;
+                ball.y = CY + (INNER_R + BALL_R + 3) * ny;
+            }
+        }
+    }
+
+    // ボール消失（中央に入った）
+    if (dist < INNER_R - BALL_R * 2) {
+        ball.active = false;
+        spawnParticles(ball.x, ball.y, '#ff4757');
+        lives--;
+        if (lives <= 0) {
+            state = 'gameover';
+        } else {
+            state = 'dead';
+            setTimeout(() => {
+                if (state === 'dead') {
+                    launchBall();
+                    state = 'playing';
+                }
+            }, 1200);
+        }
+        return;
+    }
+
+    // ブロック衝突判定
+    for (const block of blocks) {
+        if (!block.alive) continue;
+
+        const innerEdge = block.r - BLOCK_HALF_RADIAL;
+        const outerEdge = block.r + BLOCK_HALF_RADIAL;
+
+        // 距離による早期除外
+        if (dist + BALL_R < innerEdge || dist - BALL_R > outerEdge) continue;
+
+        // 角度チェック
+        const relA  = normAngle(ballAngle - block.angle);
+        const angTol = Math.atan2(BALL_R, Math.max(dist, 1));
+        if (Math.abs(relA) > block.halfArc + angTol) continue;
+
+        // 衝突確定 — どちらの面に当たったか判定
+        const dInner = dist - innerEdge;
+        const dOuter = outerEdge - dist;
+        const dSide  = (Math.abs(relA) - block.halfArc) * dist;
+
+        let rnx, rny;
+        if (dInner < dOuter && dInner <= Math.abs(dSide)) {
+            // 内側面 → 内向き法線
+            rnx = -nx; rny = -ny;
+        } else if (dOuter < dInner && dOuter <= Math.abs(dSide)) {
+            // 外側面 → 外向き法線
+            rnx = nx; rny = ny;
+        } else {
+            // 側面 → 接線方向
+            const sign = relA > 0 ? 1 : -1;
+            rnx = sign * (-ny);
+            rny = sign * ( nx);
+        }
+
+        const dot = ball.vx * rnx + ball.vy * rny;
+        if (dot < 0) {
+            ball.vx -= 2 * dot * rnx;
+            ball.vy -= 2 * dot * rny;
+        }
+
+        block.alive = false;
+        score += block.pts;
+        spawnParticles(
+            CX + block.r * Math.cos(block.angle),
+            CY + block.r * Math.sin(block.angle),
+            block.color
+        );
+        break; // 1フレームに1ブロックのみ処理
+    }
+
+    // クリア判定
+    if (blocks.every(b => !b.alive)) {
+        state = 'won';
+    }
+
+    updateParticles();
+}
+
+// ---- 描画 ----
+function drawBackground() {
+    ctx.fillStyle = '#06060f';
+    ctx.fillRect(0, 0, SIZE, SIZE);
+
+    // 同心円のグリッド
+    for (let r = INNER_R + 20; r < OUTER_R; r += 40) {
+        ctx.beginPath();
+        ctx.arc(CX, CY, r, 0, Math.PI * 2);
+        ctx.strokeStyle = 'rgba(60, 80, 180, 0.07)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+    }
+
+    // 放射状ライン
+    for (let i = 0; i < 24; i++) {
+        const a = (i / 24) * Math.PI * 2;
+        ctx.beginPath();
+        ctx.moveTo(CX + INNER_R * Math.cos(a), CY + INNER_R * Math.sin(a));
+        ctx.lineTo(CX + OUTER_R * Math.cos(a), CY + OUTER_R * Math.sin(a));
+        ctx.strokeStyle = 'rgba(60, 80, 180, 0.05)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+    }
+
+    // 外壁
+    ctx.beginPath();
+    ctx.arc(CX, CY, OUTER_R, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(100, 140, 255, 0.35)';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+}
+
+function drawBlocks() {
+    blocks.forEach(block => {
+        if (!block.alive) return;
+
+        const innerR = block.r - BLOCK_HALF_RADIAL;
+        const outerR = block.r + BLOCK_HALF_RADIAL;
+        const startA = block.angle - block.halfArc;
+        const endA   = block.angle + block.halfArc;
+
+        // ブロック本体
+        ctx.beginPath();
+        ctx.arc(CX, CY, outerR, startA, endA);
+        ctx.arc(CX, CY, innerR, endA, startA, true);
+        ctx.closePath();
+        ctx.fillStyle = block.color;
+        ctx.fill();
+
+        // 暗い境界線
+        ctx.strokeStyle = block.darkColor;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+
+        // ハイライト（上辺に白いライン）
+        ctx.beginPath();
+        ctx.arc(CX, CY, outerR - 1.5, startA + 0.03, endA - 0.03);
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
+        ctx.lineWidth = 2;
+        ctx.lineCap = 'round';
+        ctx.stroke();
+    });
+}
+
+function drawCenter() {
+    // 中央円のグロー
+    const g = ctx.createRadialGradient(CX, CY, 0, CX, CY, INNER_R);
+    g.addColorStop(0, 'rgba(30, 50, 130, 0.95)');
+    g.addColorStop(1, 'rgba(10, 20, 60, 0.7)');
+    ctx.beginPath();
+    ctx.arc(CX, CY, INNER_R, 0, Math.PI * 2);
+    ctx.fillStyle = g;
+    ctx.fill();
+
+    // 縁取り
+    ctx.beginPath();
+    ctx.arc(CX, CY, INNER_R, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(120, 170, 255, 0.7)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // スコア表示
+    ctx.textAlign    = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle    = 'rgba(180, 210, 255, 0.9)';
+    ctx.font         = `bold ${Math.round(SIZE * 0.038)}px 'Arial', sans-serif`;
+    ctx.fillText(score, CX, CY - SIZE * 0.012);
+    ctx.font      = `${Math.round(SIZE * 0.022)}px 'Arial', sans-serif`;
+    ctx.fillStyle = 'rgba(140, 170, 230, 0.6)';
+    ctx.fillText('SCORE', CX, CY + SIZE * 0.023);
+}
+
+function drawPaddle() {
+    const startA = paddleAngle - PADDLE_ARC;
+    const endA   = paddleAngle + PADDLE_ARC;
+
+    // 外側グロー
+    ctx.beginPath();
+    ctx.arc(CX, CY, PADDLE_R, startA, endA);
+    ctx.strokeStyle = 'rgba(80, 160, 255, 0.25)';
+    ctx.lineWidth   = 20;
+    ctx.lineCap     = 'round';
+    ctx.stroke();
+
+    // 中間グロー
+    ctx.beginPath();
+    ctx.arc(CX, CY, PADDLE_R, startA, endA);
+    ctx.strokeStyle = 'rgba(120, 190, 255, 0.5)';
+    ctx.lineWidth   = 10;
+    ctx.stroke();
+
+    // パドル本体
+    ctx.beginPath();
+    ctx.arc(CX, CY, PADDLE_R, startA, endA);
+    ctx.strokeStyle = '#7ecfff';
+    ctx.lineWidth   = 5;
+    ctx.stroke();
+}
+
+function drawBall() {
+    if (!ball.active) return;
+
+    // トレイル
+    trail.forEach((pt, i) => {
+        const ratio = i / trail.length;
+        ctx.globalAlpha = ratio * 0.4;
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, BALL_R * ratio, 0, Math.PI * 2);
+        ctx.fillStyle = '#a0d8ff';
+        ctx.fill();
+    });
+    ctx.globalAlpha = 1;
+
+    // グロー
+    const g = ctx.createRadialGradient(ball.x, ball.y, 0, ball.x, ball.y, BALL_R * 4);
+    g.addColorStop(0, 'rgba(255, 255, 255, 0.9)');
+    g.addColorStop(1, 'rgba(120, 190, 255, 0)');
+    ctx.beginPath();
+    ctx.arc(ball.x, ball.y, BALL_R * 4, 0, Math.PI * 2);
+    ctx.fillStyle = g;
+    ctx.fill();
+
+    // ボール本体
+    ctx.beginPath();
+    ctx.arc(ball.x, ball.y, BALL_R, 0, Math.PI * 2);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+}
+
+function drawHUD() {
+    // 残機表示
+    ctx.textAlign    = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillStyle    = 'rgba(160, 190, 255, 0.7)';
+    ctx.font         = `${Math.round(SIZE * 0.022)}px Arial`;
+    ctx.fillText('LIVES', 12, 12);
+
+    for (let i = 0; i < 3; i++) {
+        ctx.beginPath();
+        ctx.arc(SIZE * 0.095 + i * SIZE * 0.044, SIZE * 0.038, SIZE * 0.013, 0, Math.PI * 2);
+        ctx.fillStyle = i < lives ? '#7ecfff' : 'rgba(80, 80, 120, 0.5)';
+        ctx.fill();
+    }
+
+    // 操作ヒント（ゲーム中小さく）
+    if (state === 'playing') {
+        ctx.textAlign    = 'right';
+        ctx.textBaseline = 'bottom';
+        ctx.fillStyle    = 'rgba(100, 130, 200, 0.4)';
+        ctx.font         = `${Math.round(SIZE * 0.018)}px Arial`;
+        ctx.fillText('マウスでパドルを回転', SIZE - 10, SIZE - 10);
+    }
+}
+
+function drawOverlay(title, sub, titleColor) {
+    // 暗幕
+    ctx.fillStyle = 'rgba(6, 6, 15, 0.78)';
+    ctx.fillRect(0, 0, SIZE, SIZE);
+
+    ctx.textAlign    = 'center';
+    ctx.textBaseline = 'middle';
+
+    // タイトル
+    ctx.fillStyle = titleColor;
+    ctx.font      = `bold ${Math.round(SIZE * 0.072)}px Arial`;
+    ctx.fillText(title, CX, CY - SIZE * 0.07);
+
+    // サブタイトル
+    ctx.fillStyle = 'rgba(200, 220, 255, 0.8)';
+    ctx.font      = `${Math.round(SIZE * 0.034)}px Arial`;
+    ctx.fillText(sub, CX, CY + SIZE * 0.02);
+
+    // スコア
+    if (state === 'gameover' || state === 'won') {
+        ctx.fillStyle = 'rgba(160, 190, 255, 0.6)';
+        ctx.font      = `${Math.round(SIZE * 0.027)}px Arial`;
+        ctx.fillText(`SCORE: ${score}`, CX, CY + SIZE * 0.09);
+    }
+}
+
+function drawDeadFlash() {
+    ctx.fillStyle = 'rgba(255, 50, 50, 0.15)';
+    ctx.fillRect(0, 0, SIZE, SIZE);
+}
+
+// ---- 入力 ----
+canvas.addEventListener('mousemove', e => {
+    const rect = canvas.getBoundingClientRect();
+    paddleAngle = Math.atan2(e.clientY - rect.top - CY, e.clientX - rect.left - CX);
+});
+
+canvas.addEventListener('touchmove', e => {
+    e.preventDefault();
+    const rect = canvas.getBoundingClientRect();
+    const t = e.touches[0];
+    paddleAngle = Math.atan2(t.clientY - rect.top - CY, t.clientX - rect.left - CX);
+}, { passive: false });
+
+function handleStart() {
+    if (state === 'start' || state === 'gameover' || state === 'won') {
+        initGame();
+    }
+}
+canvas.addEventListener('click',    handleStart);
+canvas.addEventListener('touchend', handleStart);
+
+// ---- メインループ ----
+function loop() {
+    update();
+
+    drawBackground();
+    drawBlocks();
+    drawCenter();
+    drawPaddle();
+    if (ball.active) drawBall();
+    drawParticles();
+    drawHUD();
+
+    if      (state === 'start')    drawOverlay('円形ブロック崩し', 'クリックしてスタート', '#7ecfff');
+    else if (state === 'dead')     drawDeadFlash();
+    else if (state === 'gameover') drawOverlay('GAME OVER', 'クリックでリスタート', '#ff4757');
+    else if (state === 'won')      drawOverlay('CLEAR !!', 'クリックでもう一度', '#2ed573');
+
+    requestAnimationFrame(loop);
+}
+
+loop();
+</script>
+</body>
+</html>
